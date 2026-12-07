@@ -46,13 +46,14 @@ void PlayRound(const TcpClient& first, const TcpClient& second)
 }
 }
 
-int main()
+int main(int argc, char* argv[])
 {
     try
     {
         TcpServer server;
-        server.Listen("127.0.0.1", GamePort);
-        std::cout << "Game server listening on 127.0.0.1:" << GamePort << std::endl;
+        const std::string address = argc > 1 ? argv[1] : "127.0.0.1";
+        server.Listen(address, GamePort);
+        std::cout << "Game server listening on " << address << ":" << GamePort << std::endl;
 
         while (true)
         {

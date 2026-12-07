@@ -1,0 +1,3 @@
+Hello from the HTTP server!
+This is some_dir/file.txt.
+Привет! Сервер отображает текстовый файл.

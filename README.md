@@ -7,10 +7,11 @@
 | № | Работа | Код | Проверка |
 | --- | --- | --- | --- |
 | 1 | TCP-сокеты на ООП и обмен сообщениями | [Клиент и сервер](client_server/) | [Скриншот](screenshots/01_echo_windows.png) |
-| 2 | Камень, ножницы, бумага для двух игроков | [Код игры](rock_paper_scissors/) | [Скриншот](screenshots/02_rps_windows.png) |
+| 2 | Камень, ножницы, бумага для двух игроков | [Код игры](rock_paper_scissors/) | [Запуск и проверка](rock_paper_scissors/README.md) |
 | 3 | Многопользовательский чат с выводом сообщений на сервере | [Код сервера](chat/server.cpp) | [Скриншот первой версии](screenshots/03_chat_windows.png) |
 | 4 | Рассылка сообщений участникам чата и приём в отдельном потоке | [Код чата](chat/) | [Скриншот рассылки](screenshots/04_chat_broadcast_windows.png) |
 | 5 | Крестики-нолики по UDP для двух игроков | [Код игры](client_server_udp/) | [Запуск и проверка](client_server_udp/README.md) |
+| 6 | HTTP-сервер текстовых файлов (ДЗ №5 по PDF) | [Код сервера](http_server/) | [Запуск и проверка](http_server/README.md) |
 
 ## Общий код
 

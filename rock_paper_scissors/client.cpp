@@ -4,14 +4,16 @@
 
 #include <exception>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
-int main()
+int main(int argc, char* argv[])
 {
     try
     {
         TcpClient player;
-        player.Connect("127.0.0.1", GamePort);
+        const std::string address = argc > 1 ? argv[1] : "127.0.0.1";
+        player.Connect(address, GamePort);
         std::cout << "Choose 1 (rock), 2 (paper) or 3 (scissors):" << std::endl;
 
         std::string choice;

@@ -16,6 +16,7 @@ out/
 *.exe
 
 *.log
+!http_server/files/some_dir/server.log
 
 # IDE-специфичные данные
 .vs
