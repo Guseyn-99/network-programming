@@ -30,3 +30,5 @@ add_subdirectory(chat)
 add_subdirectory(client_server_udp)
 add_subdirectory(http_server)
 add_subdirectory(tftp_server)
+
+add_subdirectory(support_requests)
