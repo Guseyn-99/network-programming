@@ -1,52 +1,173 @@
 #include "udp_socket.hpp"
 
-#include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <cstdint>
 #include <cstdio>
-#include <exception>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <vector>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 namespace
 {
-// Как в базовом примере, два байта кода операции и два байта номера блока.
+// Формат пакетов из примера преподавателя.
+// https://github.com/worriedlemon/TOPCollege-SysNet/tree/tftp_proto
 enum Opcode : std::uint16_t { RRQ = 1, WRQ, DATA, ACK, ERROR };
 constexpr std::size_t HeaderSize = 4;
 constexpr std::size_t BlockSize = 512;
 
-std::uint16_t ReadNumber(const std::string& packet, std::size_t offset)
+std::uint16_t Number(const std::string& packet, std::size_t offset)
 {
     return static_cast<std::uint16_t>(
         (static_cast<unsigned char>(packet[offset]) << 8)
         | static_cast<unsigned char>(packet[offset + 1]));
 }
 
-std::string Header(Opcode opcode, std::uint16_t number)
+std::string Header(Opcode opcode, std::uint16_t block)
 {
     return {0, static_cast<char>(opcode),
-            static_cast<char>(number >> 8), static_cast<char>(number & 0xff)};
+            static_cast<char>(block >> 8), static_cast<char>(block & 0xff)};
 }
 
 void SendError(const UdpSocket& socket, const UdpAddress& peer,
-               std::uint16_t code, std::string_view message)
+               std::uint16_t code, const std::string& message)
 {
-    auto packet = Header(ERROR, code);
-    packet.append(message);
-    packet.push_back('\0');
-    socket.Send(peer, packet);
+    socket.Send(peer, Header(ERROR, code) + message + '\0');
+}
+
+std::optional<std::string> Exchange(const UdpSocket& socket, const UdpAddress& peer,
+                                    const std::string& reply, Opcode expected,
+                                    std::uint16_t block)
+{
+    for (int attempt = 0; attempt < 5; ++attempt)
+    {
+        socket.Send(peer, reply);
+        const auto deadline = Clock::now() + std::chrono::seconds(1);
+        while (Clock::now() < deadline)
+        {
+            const auto packet = socket.Receive(100);
+            if (!packet || packet->sender != peer || packet->data.size() < HeaderSize)
+                continue;
+            const auto opcode = Number(packet->data, 0);
+            if (opcode == ERROR)
+                return std::nullopt;
+            if (opcode != expected || packet->data.size() > HeaderSize + BlockSize
+                || (expected == ACK && packet->data.size() != HeaderSize))
+                continue;
+            const auto received = Number(packet->data, 2);
+            if (received == block)
+                return packet->data;
+            if (expected == DATA && received == static_cast<std::uint16_t>(block - 1))
+                socket.Send(peer, reply);
+        }
+    }
+    return std::nullopt;
+}
+
+void SendFile(const UdpSocket& socket, const UdpAddress& peer, const fs::path& path)
+{
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error)))
+    {
+        SendError(socket, peer, 1, "File not found");
+        return;
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+    {
+        SendError(socket, peer, 2, "Cannot read file");
+        return;
+    }
+
+    for (std::uint16_t block = 1; ; ++block)
+    {
+        auto packet = Header(DATA, block);
+        packet.resize(HeaderSize + BlockSize);
+        file.read(packet.data() + HeaderSize, static_cast<std::streamsize>(BlockSize));
+        if (file.bad() || (file.fail() && !file.eof()))
+        {
+            SendError(socket, peer, 0, "Read error");
+            return;
+        }
+        packet.resize(HeaderSize + static_cast<std::size_t>(file.gcount()));
+        if (!Exchange(socket, peer, packet, ACK, block) || packet.size() < HeaderSize + BlockSize)
+            return;
+    }
+}
+
+void StoreFile(const UdpSocket& socket, const UdpAddress& peer, fs::path path)
+{
+    const auto original = path;
+    for (unsigned suffix = 1; fs::exists(fs::symlink_status(path)); ++suffix)
+    {
+        auto name = original.stem();
+        name += "_" + std::to_string(suffix);
+        name += original.extension();
+        path = original.parent_path() / name;
+    }
+
+    // x запрещает перезапись, даже если имя заняли после проверки.
+    std::FILE* file = std::fopen(path.string().c_str(), "wbx");
+    if (!file)
+    {
+        SendError(socket, peer, 2, "Cannot create file");
+        return;
+    }
+
+    bool saved = false;
+    try
+    {
+        auto ack = Header(ACK, 0);
+        for (std::uint16_t block = 1; ; ++block)
+        {
+            const auto packet = Exchange(socket, peer, ack, DATA, block);
+            if (!packet)
+                break;
+            const auto size = packet->size() - HeaderSize;
+            if (std::fwrite(packet->data() + HeaderSize, 1, size, file) != size)
+            {
+                SendError(socket, peer, 3, "Cannot write file");
+                break;
+            }
+
+            ack = Header(ACK, block);
+            if (size < BlockSize)
+            {
+                saved = std::fclose(file) == 0;
+                file = nullptr;
+                if (saved)
+                {
+                    socket.Send(peer, ack);
+                    std::cout << "Saved: " << path << std::endl;
+                    const auto duplicate = socket.Receive(1200);
+                    if (duplicate && duplicate->sender == peer && duplicate->data == *packet)
+                        socket.Send(peer, ack);
+                }
+                else
+                    SendError(socket, peer, 3, "Cannot close file");
+                break;
+            }
+        }
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Upload failed: " << error.what() << std::endl;
+    }
+    if (file)
+        std::fclose(file);
+    if (!saved)
+    {
+        std::error_code ignored;
+        fs::remove(path, ignored);
+    }
 }
 
 bool ValidName(std::string_view name)
@@ -81,306 +202,45 @@ bool ValidName(std::string_view name)
     return true;
 }
 
-class UploadFile
+void HandleRequest(const UdpSocket& socket, const Datagram& request)
 {
-public:
-    UploadFile(const fs::path& directory, const fs::path& name)
+    const auto& data = request.data;
+    const auto opcode = Number(data, 0);
+    const auto nameEnd = data.find('\0', 2);
+    const auto modeEnd = nameEnd == std::string::npos
+        ? std::string::npos : data.find('\0', nameEnd + 1);
+    if (modeEnd == std::string::npos || (opcode != WRQ && opcode != RRQ))
     {
-        for (unsigned suffix = 0; ; ++suffix)
-        {
-            actualPath_ = directory / name;
-            if (suffix != 0)
-            {
-                auto uniqueName = name.stem();
-                uniqueName += "_" + std::to_string(suffix);
-                uniqueName += name.extension();
-                actualPath_ = directory / uniqueName;
-            }
-
-            std::error_code statusError;
-            if (fs::exists(fs::symlink_status(actualPath_, statusError)))
-                continue;
-
-            // Режим x создаёт файл только при отсутствии этого имени.
-#ifdef _WIN32
-            const int error = _wfopen_s(&file_, actualPath_.c_str(), L"wbx");
-#else
-            file_ = std::fopen(actualPath_.c_str(), "wbx");
-            const int error = errno;
-#endif
-            if (file_)
-                return;
-            if (error != EEXIST)
-                throw std::system_error(error, std::generic_category(), "create file");
-        }
+        SendError(socket, request.sender, 4, "Expected RRQ or WRQ");
+        return;
+    }
+    const auto name = data.substr(2, nameEnd - 2);
+    auto mode = data.substr(nameEnd + 1, modeEnd - nameEnd - 1);
+    for (auto& ch : mode)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    if (!ValidName(name) || mode != "octet")
+    {
+        SendError(socket, request.sender, 4, "Use a file name and octet mode");
+        return;
     }
 
-    ~UploadFile()
-    {
-        if (file_)
-            std::fclose(file_);
-        if (!finished_)
-        {
-            std::error_code ignored;
-            fs::remove(actualPath_, ignored);
-        }
-    }
-
-    UploadFile(const UploadFile&) = delete;
-    UploadFile& operator=(const UploadFile&) = delete;
-
-    bool Write(std::string_view bytes)
-    {
-        return std::fwrite(bytes.data(), 1, bytes.size(), file_) == bytes.size();
-    }
-
-    bool Finish()
-    {
-        const int result = std::fclose(file_);
-        file_ = nullptr;
-        finished_ = (result == 0);
-        return finished_;
-    }
-
-    const fs::path& Path() const { return actualPath_; }
-
-private:
-    fs::path actualPath_;
-    std::FILE* file_ = nullptr;
-    bool finished_ = false;
-};
-
-struct FinishedWrite
-{
-    std::unique_ptr<UdpSocket> socket;
-    UdpAddress peer;
-    std::string lastData;
-    std::string lastAck;
-    Clock::time_point expires;
-};
-
-class TftpServer
-{
-public:
-    explicit TftpServer(std::uint16_t port) : listener_("127.0.0.1", port) {}
-
-    void Run()
-    {
-        while (true)
-        {
-            RepeatFinalAcks();
-            const auto request = listener_.Receive(100);
-            if (!request || request->data.size() < 2)
-                continue;
-            try
-            {
-                HandleRequest(*request);
-            }
-            catch (const std::exception& error)
-            {
-                std::cerr << "Transfer failed: " << error.what() << std::endl;
-            }
-        }
-    }
-
-private:
-    UdpSocket listener_;
-    std::vector<FinishedWrite> finished_;
-
-    void RepeatFinalAcks()
-    {
-        std::erase_if(finished_, [](const FinishedWrite& item) {
-            return item.expires <= Clock::now();
-        });
-        for (const auto& item : finished_)
-        {
-            const auto packet = item.socket->Receive(0);
-            if (packet && packet->sender == item.peer && packet->data == item.lastData)
-                item.socket->Send(item.peer, item.lastAck);
-        }
-    }
-
-    std::optional<std::string> Exchange(const UdpSocket& transfer, const Datagram& request,
-                                        const std::string& reply, Opcode expected,
-                                        std::uint16_t block)
-    {
-        for (int attempt = 0; attempt < 5; ++attempt)
-        {
-            transfer.Send(request.sender, reply);
-            const auto deadline = Clock::now() + std::chrono::seconds(1);
-            while (Clock::now() < deadline)
-            {
-                RepeatFinalAcks();
-                if (const auto pending = listener_.Receive(0))
-                {
-                    if (pending->sender == request.sender && pending->data == request.data)
-                    {
-                        if (block == 1)
-                            transfer.Send(request.sender, reply);
-                    }
-                    else if (pending->data.size() >= 2
-                             && (ReadNumber(pending->data, 0) == RRQ
-                                 || ReadNumber(pending->data, 0) == WRQ))
-                        SendError(listener_, pending->sender, 0, "Server busy, try again");
-                }
-
-                const auto packet = transfer.Receive(100);
-                if (!packet || packet->data.size() < 2)
-                    continue;
-                if (packet->sender != request.sender)
-                {
-                    SendError(transfer, packet->sender, 5, "Unknown transfer ID");
-                    continue;
-                }
-                const auto opcode = ReadNumber(packet->data, 0);
-                if (opcode == ERROR)
-                    return std::nullopt;
-                if (opcode != expected || packet->data.size() < HeaderSize
-                    || (expected == ACK && packet->data.size() != HeaderSize)
-                    || packet->data.size() > HeaderSize + BlockSize)
-                {
-                    SendError(transfer, request.sender, 4, "Invalid TFTP packet");
-                    return std::nullopt;
-                }
-
-                const auto receivedBlock = ReadNumber(packet->data, 2);
-                if (receivedBlock == block)
-                    return packet->data;
-                // Повтор предыдущего DATA подтверждаем, но второй раз не записываем.
-                if (expected == DATA && receivedBlock == static_cast<std::uint16_t>(block - 1))
-                    transfer.Send(request.sender, reply);
-            }
-        }
-        std::cerr << "Transfer timed out for " << request.sender.ip << ':' << request.sender.port
-                  << std::endl;
-        return std::nullopt;
-    }
-
-    void HandleRequest(const Datagram& request)
-    {
-        const auto opcode = ReadNumber(request.data, 0);
-        if (opcode != WRQ && opcode != RRQ)
-        {
-            if (opcode != ERROR)
-                SendError(listener_, request.sender, 4, "Expected RRQ or WRQ");
-            return;
-        }
-
-        auto transfer = std::make_unique<UdpSocket>("127.0.0.1", 0);
-        const auto nameEnd = request.data.find('\0', 2);
-        const auto modeEnd = nameEnd == std::string::npos
-            ? std::string::npos : request.data.find('\0', nameEnd + 1);
-        if (modeEnd == std::string::npos)
-        {
-            SendError(*transfer, request.sender, 4, "Invalid TFTP request");
-            return;
-        }
-        const auto name = request.data.substr(2, nameEnd - 2);
-        if (!ValidName(name))
-        {
-            SendError(*transfer, request.sender, 2, "Invalid file name");
-            return;
-        }
-
-        auto mode = request.data.substr(nameEnd + 1, modeEnd - nameEnd - 1);
-        for (auto& ch : mode)
-            if (ch >= 'A' && ch <= 'Z')
-                ch = static_cast<char>(ch - 'A' + 'a');
-        if (mode != "octet")
-        {
-            SendError(*transfer, request.sender, 4, "Use octet mode");
-            return;
-        }
-
-        const fs::path fileName{std::u8string(name.begin(), name.end())};
-        try
-        {
-            if (opcode == WRQ)
-                StoreFile(transfer, request, fileName);
-            else
-                SendFile(*transfer, request, fileName);
-        }
-        catch (const std::system_error& error)
-        {
-            SendError(*transfer, request.sender, 2, "Cannot access file or complete transfer");
-            throw;
-        }
-    }
-
-    void StoreFile(std::unique_ptr<UdpSocket>& transfer, const Datagram& request,
-                   const fs::path& fileName)
-    {
-        UploadFile file(fs::path(TFTP_FILES_DIR), fileName);
-        auto ack = Header(ACK, 0);
-        for (std::uint16_t block = 1; ; ++block)
-        {
-            const auto packet = Exchange(*transfer, request, ack, DATA, block);
-            if (!packet)
-                return;
-            const auto bytes = std::string_view(*packet).substr(HeaderSize);
-            if (!file.Write(bytes) || (bytes.size() < BlockSize && !file.Finish()))
-            {
-                SendError(*transfer, request.sender, 3, "Cannot write file");
-                return;
-            }
-
-            ack = Header(ACK, block);
-            if (bytes.size() < BlockSize)
-            {
-                transfer->Send(request.sender, ack);
-                std::cout << "Saved: " << file.Path() << std::endl;
-                // Оставляем порт передачи доступным для повтора последнего ACK.
-                if (finished_.size() == 16)
-                    finished_.erase(finished_.begin());
-                finished_.push_back({std::move(transfer), request.sender, *packet, ack,
-                                     Clock::now() + std::chrono::seconds(6)});
-                return;
-            }
-        }
-    }
-
-    void SendFile(const UdpSocket& transfer, const Datagram& request, const fs::path& name)
-    {
-        const auto path = fs::path(TFTP_FILES_DIR) / name;
-        std::error_code error;
-        if (!fs::is_regular_file(fs::symlink_status(path, error)) || error)
-        {
-            SendError(transfer, request.sender, 1, "File not found");
-            return;
-        }
-        std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
-        {
-            SendError(transfer, request.sender, 2, "Cannot read file");
-            return;
-        }
-        for (std::uint16_t block = 1; ; ++block)
-        {
-            auto packet = Header(DATA, block);
-            packet.resize(HeaderSize + BlockSize);
-            file.read(packet.data() + HeaderSize, static_cast<std::streamsize>(BlockSize));
-            if (file.bad() || (file.fail() && !file.eof()))
-            {
-                SendError(transfer, request.sender, 0, "Read error");
-                return;
-            }
-            packet.resize(HeaderSize + static_cast<std::size_t>(file.gcount()));
-            if (!Exchange(transfer, request, packet, ACK, block)
-                || packet.size() < HeaderSize + BlockSize)
-                return;
-        }
-    }
-};
+    const auto path = fs::path(TFTP_FILES_DIR) / fs::path(std::u8string(name.begin(), name.end()));
+    if (opcode == WRQ)
+        StoreFile(socket, request.sender, path);
+    else
+        SendFile(socket, request.sender, path);
+}
 
 std::uint16_t ParsePort(int argc, char* argv[])
 {
     if (argc == 1)
         return 6969;
-    const std::string_view value = argv[1];
+    const std::string text = argv[1];
     unsigned port = 0;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), port);
-    if (argc != 2 || parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()
-        || port == 0 || port > 65535)
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, port);
+    if (argc != 2 || parsed.ec != std::errc{} || parsed.ptr != end || port == 0 || port > 65535)
         throw std::invalid_argument("Usage: server_tftp [port]");
     return static_cast<std::uint16_t>(port);
 }
@@ -391,9 +251,24 @@ int main(int argc, char* argv[])
     try
     {
         const auto port = ParsePort(argc, argv);
-        TftpServer server(port);
+        const UdpSocket listener("127.0.0.1", port);
         std::cout << "TFTP server listening on 127.0.0.1:" << port << std::endl;
-        server.Run();
+        while (true)
+        {
+            const auto request = listener.Receive(1000);
+            if (!request || request->data.size() < 2)
+                continue;
+
+            try
+            {
+                const UdpSocket transfer("127.0.0.1", std::uint16_t{0});
+                HandleRequest(transfer, *request);
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "Transfer failed: " << error.what() << std::endl;
+            }
+        }
     }
     catch (const std::exception& error)
     {
