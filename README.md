@@ -12,6 +12,7 @@
 | 4 | Рассылка сообщений участникам чата и приём в отдельном потоке | [Код чата](chat/) | [Скриншот рассылки](screenshots/04_chat_broadcast_windows.png) |
 | 5 | Крестики-нолики по UDP для двух игроков | [Код игры](client_server_udp/) | [Запуск и проверка](client_server_udp/README.md) |
 | 6 | HTTP-сервер текстовых файлов (ДЗ №5 по PDF) | [Код сервера](http_server/) | [Запуск и проверка](http_server/README.md) |
+| 7 | Запись файлов на TFTP-сервер (WRQ) | [Код сервера](tftp_server/) | [Запуск и проверка](tftp_server/README.md) |
 
 ## Общий код
 
